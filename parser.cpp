@@ -1,8 +1,8 @@
 // Tiny C++-subset Lexer(s) + Recursive-Descent Parser (choice: manual or regex)
-// Now also prints the token list before the AST.
+// Prints the token list (with lexeme and int value) and then the AST.
 //
 // Compile:
-//   g++ -std=c++17 -O2 -Wall -Wextra parser.cpp -o parser
+//   g++ parser.cpp -o parser
 //
 // Scope (C++ subset):
 //   - Types: int, float, bool, char, string, void
@@ -10,7 +10,7 @@
 //   - Stmts: block { }, if/else, while, for, return, expr;
 //   - Exprs: assignment (=), ||, &&, == !=, < > <= >=, + -, * / %,
 //            unary + - !, calls (), indexing [], parentheses ()
-//   - Literals: int, float, string "..." (with simple escapes), true/false, char 'a'
+//   - Literals: int, float, string "..." (escapes), true/false, char 'a'
 //   - Identifiers: ASCII [A-Za-z_][A-Za-z0-9_]*
 //   - Comments: // line, /* block */
 
@@ -28,16 +28,29 @@
 
 using namespace std;
 
+// ------------------------------ utility ------------------------------
+
+static int stringHash(const string &str)
+{
+    // simple 31-based hash into int (same as your earlier code pattern)
+    long long h = 0;
+    for (unsigned char c : str)
+        h = (h * 31 + c) & 0x7fffffff;
+    return static_cast<int>(h);
+}
+
 // ------------------------------ Tokens ------------------------------
 
 struct Token
 {
-    string type;   // e.g., T_INT, T_IDENTIFIER, T_PARENL, ...
-    string lexeme; // text
+    string type;
+    int value = 0;
+    string lexeme; // original text / unescaped content for strings/chars
     int line = 1;
     int col = 1;
 };
 
+// pretty-print tokens (now shows both lexeme + value)
 static string escapeLexeme(const string &s)
 {
     string out;
@@ -71,15 +84,14 @@ static string escapeLexeme(const string &s)
 
 static string showToken(const Token &t)
 {
+    // readable + include numeric value
     if (t.lexeme.empty())
-        return t.type;
-    // Put common lexical tokens with a quoted payload
+        return t.type + "(v=" + to_string(t.value) + ")";
     if (t.type == "T_IDENTIFIER" || t.type == "T_STRINGLIT" || t.type == "T_CHARLIT" || t.type == "T_BOOLLIT")
     {
-        return t.type + "(\"" + escapeLexeme(t.lexeme) + "\")";
+        return t.type + "(\"" + escapeLexeme(t.lexeme) + "\", v=" + to_string(t.value) + ")";
     }
-    // Numbers and punctuation just show raw lexeme
-    return t.type + "(" + escapeLexeme(t.lexeme) + ")";
+    return t.type + "(" + escapeLexeme(t.lexeme) + ", v=" + to_string(t.value) + ")";
 }
 
 struct LexError : runtime_error
@@ -137,7 +149,7 @@ struct Lexer1
         os << "Line " << line << ", Col " << col << ": " << msg;
         throw LexError(os.str());
     }
-    Token make(const string &t, const string &lex = "") { return Token{t, lex, line, col}; }
+    Token make(const string &t, const string &lex = "", int v = 0) { return Token{t, v, lex, line, col}; }
 
     static bool isIdentStart(char c) { return std::isalpha((unsigned char)c) || c == '_'; }
     static bool isIdentCont(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
@@ -147,20 +159,17 @@ struct Lexer1
         while (true)
         {
             char c = peek();
-            // whitespace
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f')
             {
                 adv();
                 continue;
             }
-            // line comment
             if (c == '/' && peek(1) == '/')
             {
                 while (peek() != '\n' && peek() != '\0')
                     adv();
                 continue;
             }
-            // block comment
             if (c == '/' && peek(1) == '*')
             {
                 adv();
@@ -216,7 +225,26 @@ struct Lexer1
         }
 
         string lex = s.substr(start, i - start);
-        return Token{isFloat ? "T_FLOATLIT" : "T_INTLIT", lex, L, C};
+        int val = 0;
+        if (isFloat)
+        {
+            // store hash since Token::value is int
+            val = stringHash(lex);
+            return Token{"T_FLOATLIT", val, lex, L, C};
+        }
+        else
+        {
+            // decimal int
+            try
+            {
+                val = stoi(lex);
+            }
+            catch (...)
+            {
+                err("Integer out of range");
+            }
+            return Token{"T_INTLIT", val, lex, L, C};
+        }
     }
 
     Token identOrKeyword()
@@ -229,10 +257,19 @@ struct Lexer1
         while (isIdentCont(peek()))
             adv();
         string lex = s.substr(start, i - start);
+
         auto it = KEYWORDS.find(lex);
         if (it != KEYWORDS.end())
-            return Token{it->second, lex, L, C};
-        return Token{"T_IDENTIFIER", lex, L, C};
+        {
+            if (it->second == "T_BOOLLIT")
+            {
+                int v = (lex == "true") ? 1 : 0;
+                return Token{"T_BOOLLIT", v, lex, L, C};
+            }
+            return Token{it->second, 0, lex, L, C};
+        }
+        // identifier: store a hash in value
+        return Token{"T_IDENTIFIER", stringHash(lex), lex, L, C};
     }
 
     // "string" with simple escapes; 'c' for char
@@ -291,8 +328,13 @@ struct Lexer1
             }
         }
         if (quote == '\"')
-            return Token{"T_STRINGLIT", buf, L, C};
-        return Token{"T_CHARLIT", buf, L, C};
+        {
+            // string value -> hash in Token::value (keep text in lexeme)
+            return Token{"T_STRINGLIT", stringHash(buf), buf, L, C};
+        }
+        // char: store code (ASCII)
+        int v = !buf.empty() ? static_cast<unsigned char>(buf[0]) : 0;
+        return Token{"T_CHARLIT", v, buf, L, C};
     }
 
     vector<Token> tokenize()
@@ -326,7 +368,7 @@ struct Lexer1
             {
                 if (starts(p.first))
                 {
-                    out.push_back(Token{p.second, p.first, line, col});
+                    out.push_back(Token{p.second, 0, p.first, line, col});
                     for (size_t k = 0; k < p.first.size(); ++k)
                         adv();
                     matched = true;
@@ -339,14 +381,14 @@ struct Lexer1
             auto it = SINGLE.find(c);
             if (it != SINGLE.end())
             {
-                out.push_back(Token{it->second, string(1, c), line, col});
+                out.push_back(Token{it->second, 0, string(1, c), line, col});
                 adv();
                 continue;
             }
 
             err(string("Unexpected character '") + c + "'");
         }
-        out.push_back(Token{"T_EOF", "", line, col});
+        out.push_back(Token{"T_EOF", 0, "", line, col});
         return out;
     }
 };
@@ -365,7 +407,6 @@ struct Lexer2
         regex re;
         bool skip = false;
     };
-
     vector<Rule> rules = {
         {"WS", regex(R"(^[ \t\r\n\v\f]+)"), true},
         {"LCOM", regex(R"(^//[^\n]*)"), false},
@@ -427,7 +468,7 @@ struct Lexer2
 
                     if (rule.name == "LCOM" || rule.name == "BCOM")
                     {
-                        // ignore comments for parser
+                        // ignore comments
                     }
                     else if (rule.name == "STR")
                     {
@@ -470,7 +511,7 @@ struct Lexer2
                                 break;
                             }
                         }
-                        out.push_back(Token{"T_STRINGLIT", un, L, C});
+                        out.push_back(Token{"T_STRINGLIT", stringHash(un), un, L, C});
                     }
                     else if (rule.name == "CHR")
                     {
@@ -506,21 +547,66 @@ struct Lexer2
                                 break;
                             }
                         }
-                        out.push_back(Token{"T_CHARLIT", un, L, C});
+                        int v = !un.empty() ? static_cast<unsigned char>(un[0]) : 0;
+                        out.push_back(Token{"T_CHARLIT", v, un, L, C});
                     }
-                    else if (rule.name == "HEX" || rule.name == "DEC")
+                    else if (rule.name == "HEX")
                     {
-                        bool isFloat = (rule.name == "DEC" &&
-                                        (lex.find('.') != string::npos || lex.find('e') != string::npos || lex.find('E') != string::npos));
-                        out.push_back(Token{isFloat ? "T_FLOATLIT" : "T_INTLIT", lex, L, C});
+                        // hex integer -> int
+                        long long v = 0;
+                        for (size_t j = 2; j < lex.size(); ++j)
+                        {
+                            char c = lex[j];
+                            int hv = (c >= '0' && c <= '9')   ? c - '0'
+                                     : (c >= 'a' && c <= 'f') ? 10 + (c - 'a')
+                                     : (c >= 'A' && c <= 'F') ? 10 + (c - 'A')
+                                                              : 0;
+                            v = (v << 4) + hv;
+                            if (v > std::numeric_limits<int>::max())
+                                err("Integer out of range");
+                        }
+                        out.push_back(Token{"T_INTLIT", static_cast<int>(v), lex, L, C});
+                    }
+                    else if (rule.name == "DEC")
+                    {
+                        bool isFloat = (lex.find('.') != string::npos) || (lex.find('e') != string::npos) || (lex.find('E') != string::npos);
+                        if (isFloat)
+                        {
+                            out.push_back(Token{"T_FLOATLIT", stringHash(lex), lex, L, C});
+                        }
+                        else
+                        {
+                            int v = 0;
+                            try
+                            {
+                                v = stoi(lex);
+                            }
+                            catch (...)
+                            {
+                                err("Integer out of range");
+                            }
+                            out.push_back(Token{"T_INTLIT", v, lex, L, C});
+                        }
                     }
                     else if (rule.name == "ID")
                     {
                         auto it = KEYWORDS.find(lex);
                         if (it != KEYWORDS.end())
-                            out.push_back(Token{it->second, lex, L, C});
+                        {
+                            if (it->second == "T_BOOLLIT")
+                            {
+                                int v = (lex == "true") ? 1 : 0;
+                                out.push_back(Token{"T_BOOLLIT", v, lex, L, C});
+                            }
+                            else
+                            {
+                                out.push_back(Token{it->second, 0, lex, L, C});
+                            }
+                        }
                         else
-                            out.push_back(Token{"T_IDENTIFIER", lex, L, C});
+                        {
+                            out.push_back(Token{"T_IDENTIFIER", stringHash(lex), lex, L, C});
+                        }
                     }
                     else if (rule.name == "OP2")
                     {
@@ -529,7 +615,7 @@ struct Lexer2
                         auto it = M2.find(lex);
                         if (it == M2.end())
                             err("Unknown operator: " + lex);
-                        out.push_back(Token{it->second, lex, L, C});
+                        out.push_back(Token{it->second, 0, lex, L, C});
                     }
                     else if (rule.name == "OP1")
                     {
@@ -537,7 +623,7 @@ struct Lexer2
                         auto it = SINGLE.find(c);
                         if (it == SINGLE.end())
                             err(string("Unexpected character '") + c + "'");
-                        out.push_back(Token{it->second, string(1, c), L, C});
+                        out.push_back(Token{it->second, 0, string(1, c), L, C});
                     }
                     else
                     {
@@ -558,11 +644,10 @@ struct Lexer2
                 err(os.str());
             }
         }
-        out.push_back(Token{"T_EOF", "", line, col});
+        out.push_back(Token{"T_EOF", 0, "", line, col});
         return out;
     }
 };
-
 // ------------------------------ AST ------------------------------
 
 struct Expr;
@@ -577,7 +662,7 @@ struct Expr
     string kind;    // "Literal", "Identifier", "Unary", "Binary", "Call", "Index", "Grouping"
     string op;      // for unary/binary
     string litType; // T_INTLIT/T_FLOATLIT/T_STRINGLIT/T_BOOLLIT/T_CHARLIT
-    string value;   // literal or identifier name
+    string value;   // keep text for printing; you can add an int field later if desired
     vector<ExprPtr> args;
 };
 
@@ -620,7 +705,6 @@ struct Decl
     ExprPtr varInit;
 };
 
-// AST printers
 static void printExpr(const ExprPtr &e, int ind = 0)
 {
     auto pad = [&](int n)
@@ -773,658 +857,3 @@ static void printStmt(const StmtPtr &s, int ind = 0)
         pad(ind);
         cout << "]\n";
     }
-    else if (s->kind == "Block")
-    {
-        pad(ind);
-        cout << "Block[\n";
-        for (auto &x : s->block)
-            printStmt(x, ind + 2);
-        pad(ind);
-        cout << "]\n";
-    }
-    else
-    {
-        pad(ind);
-        cout << "<?> stmt\n";
-    }
-}
-
-static void printDecl(const DeclPtr &d, int ind = 0)
-{
-    auto pad = [&](int n)
-    { for(int i=0;i<n;i++) cout<<' '; };
-    if (!d)
-    {
-        pad(ind);
-        cout << "null\n";
-        return;
-    }
-    if (d->kind == "FnDecl")
-    {
-        pad(ind);
-        cout << "FnDecl(type=" << d->retType << ", name=" << d->fnName << ") params[\n";
-        for (auto &p : d->params)
-        {
-            pad(ind + 2);
-            cout << p.first << " " << p.second << "\n";
-        }
-        pad(ind);
-        cout << "] body[\n";
-        for (auto &s : d->body)
-            printStmt(s, ind + 2);
-        pad(ind);
-        cout << "]\n";
-    }
-    else if (d->kind == "VarDecl")
-    {
-        pad(ind);
-        cout << "VarDecl(type=" << d->varType << ", name=" << d->varName << ")\n";
-        if (d->varInit)
-            printExpr(d->varInit, ind + 2);
-    }
-    else
-        pad(ind);
-    cout << "<?> decl\n";
-}
-
-// ------------------------------ Parser ------------------------------
-
-struct ParseError : runtime_error
-{
-    using runtime_error::runtime_error;
-};
-
-struct Parser
-{
-    vector<Token> ts;
-    size_t i = 0;
-
-    Parser() = default;
-    explicit Parser(vector<Token> toks) : ts(move(toks)) {}
-
-    const Token &peek(size_t k = 0) const
-    {
-        static Token eof{"T_EOF", "", 0, 0};
-        return (i + k < ts.size() ? ts[i + k] : eof);
-    }
-    bool match(const string &t)
-    {
-        if (peek().type == t)
-        {
-            ++i;
-            return true;
-        }
-        return false;
-    }
-    const Token &expect(const string &t, const string &msg)
-    {
-        if (!match(t))
-            throw ParseError(msg + " at " + toLoc(peek()));
-        return ts[i - 1];
-    }
-    static string toLoc(const Token &t)
-    {
-        ostringstream os;
-        os << "(line " << t.line << ", col " << t.col << ")";
-        return os.str();
-    }
-
-    bool isTypeTok(const Token &t) const
-    {
-        static const unordered_set<string> types = {"T_INT", "T_FLOAT", "T_BOOL", "T_CHAR", "T_STRING", "T_VOID"};
-        return types.count(t.type) > 0;
-    }
-
-    vector<DeclPtr> parseProgram()
-    {
-        vector<DeclPtr> out;
-        while (peek().type != "T_EOF")
-        {
-            if (isTypeTok(peek()))
-            {
-                if (peek(1).type == "T_IDENTIFIER" && peek(2).type == "T_PARENL")
-                {
-                    out.push_back(parseFunc());
-                }
-                else
-                {
-                    out.push_back(parseTopVarDecl());
-                    expect("T_SEMICOLON", "Expected ';' after variable declaration");
-                }
-            }
-            else
-            {
-                throw ParseError(string("Expected declaration at ") + toLoc(peek()));
-            }
-        }
-        return out;
-    }
-
-    DeclPtr parseFunc()
-    {
-        string ty = peek().lexeme;
-        expect(peek().type, "Expected type");
-        Token name = expect("T_IDENTIFIER", "Expected function name");
-        expect("T_PARENL", "Expected '('");
-        vector<pair<string, string>> params;
-        if (peek().type != "T_PARENR")
-        {
-            while (true)
-            {
-                if (!isTypeTok(peek()))
-                    throw ParseError("Expected parameter type " + toLoc(peek()));
-                string pty = peek().lexeme;
-                expect(peek().type, "param type");
-                Token pid = expect("T_IDENTIFIER", "Expected parameter name");
-                params.push_back({pty, pid.lexeme});
-                if (!match("T_COMMA"))
-                    break;
-            }
-        }
-        expect("T_PARENR", "Expected ')'");
-        auto body = parseBlock();
-
-        auto d = make_shared<Decl>();
-        d->kind = "FnDecl";
-        d->retType = ty;
-        d->fnName = name.lexeme;
-        d->params = params;
-        d->body = move(body);
-        return d;
-    }
-
-    DeclPtr parseTopVarDecl()
-    {
-        string ty = peek().lexeme;
-        expect(peek().type, "Expected type");
-        Token id = expect("T_IDENTIFIER", "Expected variable name");
-        ExprPtr init;
-        if (match("T_ASSIGNOP"))
-            init = parseExpr();
-        auto d = make_shared<Decl>();
-        d->kind = "VarDecl";
-        d->varType = ty;
-        d->varName = id.lexeme;
-        d->varInit = init;
-        return d;
-    }
-
-    vector<StmtPtr> parseBlock()
-    {
-        expect("T_BRACEL", "Expected '{'");
-        vector<StmtPtr> out;
-        while (peek().type != "T_BRACER")
-        {
-            out.push_back(parseStmt());
-        }
-        expect("T_BRACER", "Expected '}'");
-        return out;
-    }
-
-
-    StmtPtr parseStmt()
-    {
-        if (peek().type == "T_BRACEL")
-        {
-            auto s = make_shared<Stmt>();
-            s->kind = "Block";
-            s->block = parseBlock();
-            return s;
-        }
-        if (peek().type == "T_IF")
-        {
-            i++;
-            expect("T_PARENL", "Expected '(' after if");
-            auto cond = parseExpr();
-            expect("T_PARENR", "Expected ')'");
-            auto thenS = parseStmt();
-            vector<StmtPtr> elseBlk;
-            if (match("T_ELSE"))
-            {
-                auto e = parseStmt();
-                if (e->kind == "Block")
-                    elseBlk = e->block;
-                else
-                    elseBlk = {e};
-            }
-            auto s = make_shared<Stmt>();
-            s->kind = "If";
-            s->ifCond = cond;
-            if (thenS->kind == "Block")
-                s->ifBlock = thenS->block;
-            else
-                s->ifBlock = {thenS};
-            s->elseBlock = move(elseBlk);
-            return s;
-        }
-        if (peek().type == "T_WHILE")
-        {
-            i++;
-            expect("T_PARENL", "Expected '(' after while");
-            auto cond = parseExpr();
-            expect("T_PARENR", "Expected ')'");
-            auto body = parseStmt();
-            auto s = make_shared<Stmt>();
-            s->kind = "While";
-            s->whileCond = cond;
-            if (body->kind == "Block")
-                s->whileBlock = body->block;
-            else
-                s->whileBlock = {body};
-            return s;
-        }
-        if (peek().type == "T_FOR")
-        {
-            i++;
-            expect("T_PARENL", "Expected '(' after for");
-            auto s = make_shared<Stmt>();
-            s->kind = "For";
-            if (isTypeTok(peek()))
-            {
-                s->hasInitDecl = true;
-                string ty = peek().lexeme;
-                expect(peek().type, "type");
-                Token id = expect("T_IDENTIFIER", "Expected identifier");
-                s->forInitType = ty;
-                s->forInitName = id.lexeme;
-                if (match("T_ASSIGNOP"))
-                    s->forInitExpr = parseExpr();
-                expect("T_SEMICOLON", "Expected ';' after for-init");
-            }
-            else
-            {
-                if (peek().type != "T_SEMICOLON")
-                {
-                    s->expr = parseExpr();
-                }
-                expect("T_SEMICOLON", "Expected ';' after for-init expr");
-            }
-            if (peek().type != "T_SEMICOLON")
-                s->forCond = parseExpr();
-            expect("T_SEMICOLON", "Expected ';' after for-cond");
-            if (peek().type != "T_PARENR")
-                s->forUpdt = parseExpr();
-            expect("T_PARENR", "Expected ')'");
-            auto body = parseStmt();
-            if (body->kind == "Block")
-                s->forBlock = body->block;
-            else
-                s->forBlock = {body};
-            return s;
-        }
-        if (peek().type == "T_RETURN")
-        {
-            i++;
-            ExprPtr e;
-            if (peek().type != "T_SEMICOLON")
-                e = parseExpr();
-            expect("T_SEMICOLON", "Expected ';' after return");
-            auto s = make_shared<Stmt>();
-            s->kind = "Return";
-            s->ret = e;
-            return s;
-        }
-        if (isTypeTok(peek()))
-        {
-            string ty = peek().lexeme;
-            expect(peek().type, "type");
-            Token id = expect("T_IDENTIFIER", "Expected identifier");
-            ExprPtr init;
-            if (match("T_ASSIGNOP"))
-                init = parseExpr();
-            expect("T_SEMICOLON", "Expected ';' after declaration");
-            auto s = make_shared<Stmt>();
-            s->kind = "VarDecl";
-            s->typeTok = ty;
-            s->name = id.lexeme;
-            s->init = init;
-            return s;
-        }
-        if (peek().type != "T_SEMICOLON")
-        {
-            auto e = parseExpr();
-            expect("T_SEMICOLON", "Expected ';' after expression");
-            auto s = make_shared<Stmt>();
-            s->kind = "ExprStmt";
-            s->expr = e;
-            return s;
-        }
-        expect("T_SEMICOLON", "Expected ';'");
-        auto s = make_shared<Stmt>();
-        s->kind = "ExprStmt";
-        return s;
-    }
-
-    // Expressions
-    ExprPtr parseExpr() { return parseAssign(); }
-    ExprPtr parseAssign()
-    {
-        auto lhs = parseOr();
-        if (match("T_ASSIGNOP"))
-        {
-            Token op = ts[i - 1];
-            auto rhs = parseAssign();
-            auto e = make_shared<Expr>();
-            e->kind = "Binary";
-            e->op = op.type;
-            e->args = {lhs, rhs};
-            return e;
-        }
-        return lhs;
-    }
-    
-ExprPtr parseOr()
-    {
-        auto e = parseAnd();
-        while (match("T_OROR"))
-        {
-            Token op = ts[i - 1];
-            auto r = parseAnd();
-            auto n = make_shared<Expr>();
-            n->kind = "Binary";
-            n->op = op.type;
-            n->args = {e, r};
-            e = n;
-        }
-        return e;
-    }
-    ExprPtr parseAnd()
-    {
-        auto e = parseEq();
-        while (match("T_ANDAND"))
-        {
-            Token op = ts[i - 1];
-            auto r = parseEq();
-            auto n = make_shared<Expr>();
-            n->kind = "Binary";
-            n->op = op.type;
-            n->args = {e, r};
-            e = n;
-        }
-        return e;
-    }
-    ExprPtr parseEq()
-    {
-        auto e = parseRel();
-        while (peek().type == "T_EQUALSOP" || peek().type == "T_NEQ")
-        {
-            Token op = peek();
-            i++;
-            auto r = parseRel();
-            auto n = make_shared<Expr>();
-            n->kind = "Binary";
-            n->op = op.type;
-            n->args = {e, r};
-            e = n;
-        }
-        return e;
-    }
-    ExprPtr parseRel()
-    {
-        auto e = parseAdd();
-        while (peek().type == "T_LT" || peek().type == "T_GT" || peek().type == "T_LTE" || peek().type == "T_GTE")
-        {
-            Token op = peek();
-            i++;
-            auto r = parseAdd();
-            auto n = make_shared<Expr>();
-            n->kind = "Binary";
-            n->op = op.type;
-            n->args = {e, r};
-            e = n;
-        }
-        return e;
-    }
-    ExprPtr parseAdd()
-    {
-        auto e = parseMul();
-        while (peek().type == "T_PLUS" || peek().type == "T_MINUS")
-        {
-            Token op = peek();
-            i++;
-            auto r = parseMul();
-            auto n = make_shared<Expr>();
-            n->kind = "Binary";
-            n->op = op.type;
-            n->args = {e, r};
-            e = n;
-        }
-        return e;
-    }
-    ExprPtr parseMul()
-    {
-        auto e = parseUnary();
-        while (peek().type == "T_STAR" || peek().type == "T_SLASH" || peek().type == "T_PERCENT")
-        {
-            Token op = peek();
-            i++;
-            auto r = parseUnary();
-            auto n = make_shared<Expr>();
-            n->kind = "Binary";
-            n->op = op.type;
-            n->args = {e, r};
-            e = n;
-        }
-        return e;
-    }
-
-    ExprPtr parseUnary()
-    {
-        if (peek().type == "T_PLUS" || peek().type == "T_MINUS" || peek().type == "T_BANG")
-        {
-            Token op = peek();
-            i++;
-            auto e = make_shared<Expr>();
-            e->kind = "Unary";
-            e->op = op.type;
-            e->args = {parseUnary()};
-            return e;
-        }
-        return parsePostfix();
-    }
-
-    ExprPtr parsePostfix()
-    {
-        auto e = parsePrimary();
-        while (true)
-        {
-            if (match("T_PARENL"))
-            {
-                auto call = make_shared<Expr>();
-                call->kind = "Call";
-                if (e->kind == "Identifier")
-                    call->value = e->value;
-                else
-                    throw ParseError("Call target must be identifier at " + toLoc(peek()));
-                if (peek().type != "T_PARENR")
-                {
-                    while (true)
-                    {
-                        call->args.push_back(parseExpr());
-                        if (!match("T_COMMA"))
-                            break;
-                    }
-                }
-                expect("T_PARENR", "Expected ')'");
-                e = call;
-                continue;
-            }
-            if (match("T_BRACKETL"))
-            {
-                auto idx = make_shared<Expr>();
-                idx->kind = "Index";
-                idx->args.push_back(e);
-                idx->args.push_back(parseExpr());
-                expect("T_BRACKETR", "Expected ']'");
-                e = idx;
-                continue;
-            }
-            break;
-        }
-        return e;
-    }
-
-    ExprPtr parsePrimary()
-    {
-        const Token &t = peek();
-        if (t.type == "T_INTLIT")
-        {
-            i++;
-            auto e = make_shared<Expr>();
-            e->kind = "Literal";
-            e->litType = "T_INTLIT";
-            e->value = t.lexeme;
-            return e;
-        }
-        if (t.type == "T_FLOATLIT")
-        {
-            i++;
-            auto e = make_shared<Expr>();
-            e->kind = "Literal";
-            e->litType = "T_FLOATLIT";
-            e->value = t.lexeme;
-            return e;
-        }
-        if (t.type == "T_STRINGLIT")
-        {
-            i++;
-            auto e = make_shared<Expr>();
-            e->kind = "Literal";
-            e->litType = "T_STRINGLIT";
-            e->value = t.lexeme;
-            return e;
-        }
-        if (t.type == "T_CHARLIT")
-        {
-            i++;
-            auto e = make_shared<Expr>();
-            e->kind = "Literal";
-            e->litType = "T_CHARLIT";
-            e->value = t.lexeme;
-            return e;
-        }
-        if (t.type == "T_BOOLLIT")
-        {
-            i++;
-            auto e = make_shared<Expr>();
-            e->kind = "Literal";
-            e->litType = "T_BOOLLIT";
-            e->value = t.lexeme;
-            return e;
-        }
-        if (t.type == "T_IDENTIFIER")
-        {
-            i++;
-            auto e = make_shared<Expr>();
-            e->kind = "Identifier";
-            e->value = t.lexeme;
-            return e;
-        }
-        if (match("T_PARENL"))
-        {
-            auto e = make_shared<Expr>();
-            e->kind = "Grouping";
-            e->args = {parseExpr()};
-            expect("T_PARENR", "Expected ')'");
-            return e;
-        }
-        throw ParseError(string("Expected expression at ") + toLoc(t));
-    }
-};
-
-// ------------------------------ Demo main ------------------------------
-
-static const string SAMPLE_CPP = R"(
-
-int add(int x, int y) { 
-    return x + y;
-}
-
-int mainFn() {
-    int a = 3;
-    int b = 6;
-    int f = 1;
-    int z = 2;
-    int h = 6 * f + 3 * 2 - b * b * z * z;
-    int c = 10 - (-b * 10 + 12) + (5 - 10);
-
-    // control flow
-    if (a == 3) { a = a + 1; } else { a = a - 1; }
-
-    while (a < 10) { a = a + 1; }
-
-    for (int i = 0; i < 5; i = i + 1) { b = b + i; }
-
-    return add(a, b);
-}
-)";
-
-static void printTokens(const vector<Token> &toks)
-{
-    cout << "Tokens:\n[";
-    bool first = true;
-    for (const auto &t : toks)
-    {
-        if (t.type == "T_EOF")
-            break; // don't print EOF
-        if (!first)
-            cout << ", ";
-        cout << showToken(t);
-        first = false;
-    }
-    cout << "]\n";
-}
-
-int main()
-{
-    cout << "Run which lexer?\n1) manual (ASCII, C++ subset)\n2) regex (C++ subset)\n> ";
-    int choice = 0;
-    if (!(cin >> choice))
-    {
-        cerr << "Invalid input\n";
-        return 1;
-    }
-    string input = SAMPLE_CPP;
-
-    try
-    {
-        vector<Token> toks;
-        if (choice == 1)
-        {
-            Lexer1 lx{input};
-            toks = lx.tokenize();
-        }
-        else if (choice == 2)
-        {
-            Lexer2 lx{input};
-            toks = lx.tokenize();
-        }
-        else
-        {
-            cerr << "Please enter 1 or 2\n";
-            return 1;
-        }
-
-        // ---- NEW: print tokens first ----
-        printTokens(toks);
-
-        Parser p{toks};
-        auto decls = p.parseProgram();
-
-        cout << "AST:\n[\n";
-        for (auto &d : decls)
-            printDecl(d, 2);
-        cout << "]\n";
-    }
-    catch (const LexError &e)
-    {
-        cerr << "LexerError: " << e.what() << "\n";
-        return 1;
-    }
-    catch (const ParseError &e)
-    {
-        cerr << "ParseError: " << e.what() << "\n";
-        return 1;
-    }
-    return 0;
-}
