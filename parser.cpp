@@ -2933,6 +2933,291 @@ int runIRGen(const vector<DeclPtr>& decls) {
 
 
 
+static string readFile(const string &path)
+{
+    ifstream ifs(path, ios::binary);
+    if (!ifs)
+    {
+        throw runtime_error("Could not open file: " + path);
+    }
+    return string(
+        istreambuf_iterator<char>(ifs),
+        istreambuf_iterator<char>());
+}
+
+
+
+// ------------------------------ x86 Assembler (Bonus A) ------------------------------
+static inline string trimStr(const string &s) {
+    size_t i = 0, j = s.size();
+    while (i < j && isspace((unsigned char)s[i])) ++i;
+    while (j > i && isspace((unsigned char)s[j - 1])) --j;
+    return s.substr(i, j - i);
+}
+
+static vector<string> splitAsmTokens(const string &line) {
+    vector<string> tok;
+    string cur;
+    for (char c : line) {
+        if (c == ',' || isspace((unsigned char)c)) {
+            if (!cur.empty()) {
+                tok.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) tok.push_back(cur);
+    return tok;
+}
+
+static int x86RegCode(const string &r) {
+    if (r == "eax") return 0;
+    if (r == "ecx") return 1;
+    if (r == "edx") return 2;
+    if (r == "ebx") return 3;
+    if (r == "esp") return 4;
+    if (r == "ebp") return 5;
+    if (r == "esi") return 6;
+    if (r == "edi") return 7;
+    return -1;
+}
+
+static unsigned int parseImm32(const string &s) {
+    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        return (unsigned int)stoul(s, nullptr, 16);
+    }
+    if (!s.empty() && (s.back() == 'h' || s.back() == 'H')) {
+        string t = s.substr(0, s.size() - 1);
+        return (unsigned int)stoul(t, nullptr, 16);
+    }
+    return (unsigned int)stol(s, nullptr, 10);
+}
+
+struct PendingRelocX86 {
+    size_t instrOffset;   
+    string kind;          
+    string label;         
+    size_t dispOffset;   
+};
+
+int runX86Assembler() {
+    string src;
+    try {
+        src = readFile("prog_x86.s");
+    } catch (const exception &e) {
+        cerr << "Assembler error: " << e.what() << "\n";
+        return 1;
+    }
+
+    vector<string> lines;
+    {
+        istringstream iss(src);
+        string line;
+        while (getline(iss, line)) {
+            auto pos = line.find(';');
+            if (pos != string::npos) line = line.substr(0, pos);
+            pos = line.find('#');
+            if (pos != string::npos) line = line.substr(0, pos);
+
+            line = trimStr(line);
+            if (!line.empty())
+                lines.push_back(line);
+        }
+    }
+
+    unordered_map<string, size_t> labelAddr;
+    vector<PendingRelocX86> pending;
+    vector<unsigned char> code;
+
+    for (size_t ln = 0; ln < lines.size(); ++ln) {
+        string l = lines[ln];
+
+        if (!l.empty() && l.back() == ':') {
+            string lab = trimStr(l.substr(0, l.size() - 1));
+            if (lab.empty()) {
+                cerr << "Assembler error: empty label at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            if (labelAddr.count(lab)) {
+                cerr << "Assembler error: label redefined: " << lab << "\n";
+                return 1;
+            }
+            labelAddr[lab] = code.size();
+            continue;
+        }
+
+        auto toks = splitAsmTokens(l);
+        if (toks.empty())
+            continue;
+
+        string op = toks[0];
+
+        if (op == "mov") {
+            if (toks.size() != 3) {
+                cerr << "Assembler error: mov expects 2 operands at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            string dst = toks[1];
+            string src = toks[2];
+            int rDst = x86RegCode(dst);
+            if (rDst < 0) {
+                cerr << "Assembler error: invalid dest reg in mov at line " << (ln + 1) << "\n";
+                return 1;
+            }
+
+            int rSrc = x86RegCode(src);
+            if (rSrc >= 0) {
+                code.push_back(0x89);
+                unsigned char modrm = 0xC0; 
+                modrm |= (rSrc << 3);       
+                modrm |= (rDst & 0x7);     
+                code.push_back(modrm);
+            } else {
+                unsigned int imm = parseImm32(src);
+                code.push_back((unsigned char)(0xB8 + rDst));
+                for (int i = 0; i < 4; ++i)
+                    code.push_back((unsigned char)((imm >> (8 * i)) & 0xFF));
+            }
+        }
+        else if (op == "add" || op == "sub" || op == "cmp") {
+            if (toks.size() != 3) {
+                cerr << "Assembler error: " << op << " expects 2 operands at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            string dst = toks[1];
+            string src = toks[2];
+            int rDst = x86RegCode(dst);
+            if (rDst < 0) {
+                cerr << "Assembler error: invalid dest reg in " << op << " at line " << (ln + 1) << "\n";
+                return 1;
+            }
+
+            int rSrc = x86RegCode(src);
+            if (rSrc >= 0) {
+                unsigned char opcode;
+                if (op == "add") opcode = 0x01;  
+                else if (op == "sub") opcode = 0x29; 
+                else opcode = 0x39;               
+
+                code.push_back(opcode);
+                unsigned char modrm = 0xC0;       
+                modrm |= (rSrc << 3);             
+                modrm |= (rDst & 0x7);            
+                code.push_back(modrm);
+            } else {
+                unsigned char subcode;
+                if (op == "add") subcode = 0;   
+                else if (op == "sub") subcode = 5; 
+                else subcode = 7;               
+
+                unsigned int imm = parseImm32(src);
+                code.push_back(0x81);
+                unsigned char modrm = 0xC0;
+                modrm |= (subcode << 3);        
+                modrm |= (rDst & 0x7);          
+                code.push_back(modrm);
+                for (int i = 0; i < 4; ++i)
+                    code.push_back((unsigned char)((imm >> (8 * i)) & 0xFF));
+            }
+        }
+        else if (op == "inc" || op == "dec") {
+            if (toks.size() != 2) {
+                cerr << "Assembler error: " << op << " expects 1 operand at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            int r = x86RegCode(toks[1]);
+            if (r < 0) {
+                cerr << "Assembler error: invalid reg in " << op << " at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            if (op == "inc") code.push_back((unsigned char)(0x40 + r));
+            else             code.push_back((unsigned char)(0x48 + r));
+        }
+        else if (op == "push" || op == "pop") {
+            if (toks.size() != 2) {
+                cerr << "Assembler error: " << op << " expects 1 operand at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            int r = x86RegCode(toks[1]);
+            if (r < 0) {
+                cerr << "Assembler error: invalid reg in " << op << " at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            if (op == "push") code.push_back((unsigned char)(0x50 + r));
+            else              code.push_back((unsigned char)(0x58 + r));
+        }
+        else if (op == "jmp" || op == "je" || op == "jne") {
+            if (toks.size() != 2) {
+                cerr << "Assembler error: " << op << " expects label at line " << (ln + 1) << "\n";
+                return 1;
+            }
+            string lab = toks[1];
+            size_t instrOffset = code.size();
+
+            if (op == "jmp") {
+                code.push_back(0xE9);  
+                for (int i = 0; i < 4; ++i) code.push_back(0x00);
+            } else if (op == "je") {
+                code.push_back(0x0F);
+                code.push_back(0x84);  
+                for (int i = 0; i < 4; ++i) code.push_back(0x00);
+            } else { 
+                code.push_back(0x0F);
+                code.push_back(0x85);  
+                for (int i = 0; i < 4; ++i) code.push_back(0x00);
+            }
+
+            PendingRelocX86 pr;
+            pr.instrOffset = instrOffset;
+            pr.kind = op;
+            pr.label = lab;
+            pr.dispOffset = (op == "jmp") ? instrOffset + 1 : instrOffset + 2;
+            pending.push_back(pr);
+        }
+        else if (op == "ret") {
+            code.push_back(0xC3);
+        }
+        else {
+            cerr << "Assembler error: unknown opcode '" << op
+                 << "' at line " << (ln + 1) << "\n";
+            return 1;
+        }
+    }
+
+    for (auto &r : pending) {
+        auto it = labelAddr.find(r.label);
+        if (it == labelAddr.end()) {
+            cerr << "Assembler error: undefined label '" << r.label << "'\n";
+            return 1;
+        }
+        size_t target = it->second;
+        size_t nextInstr;
+        if (r.kind == "jmp") {
+            nextInstr = r.instrOffset + 5; 
+        } else {
+            nextInstr = r.instrOffset + 6; 
+        }
+        int32_t rel = (int32_t)target - (int32_t)nextInstr;
+
+        for (int i = 0; i < 4; ++i)
+            code[r.dispOffset + i] = (unsigned char)((rel >> (8 * i)) & 0xFF);
+    }
+
+    ofstream ofs("prog_x86.bin", ios::binary);
+    if (!ofs) {
+        cerr << "Assembler error: could not open prog_x86.bin for writing\n";
+        return 1;
+    }
+    ofs.write((const char *)code.data(), (std::streamsize)code.size());
+    ofs.close();
+
+    cout << "Assembler: wrote " << code.size() << " bytes to prog_x86.bin\n";
+    return 0;
+}
+
+
 
 static const string SAMPLE_CPP1 = R"(
 int h=a+100-20/b*3;
@@ -3021,21 +3306,11 @@ int h=a+100-20/b*3;
 // // trailing comment
 // )";
 
-static string readFile(const string &path)
-{
-    ifstream ifs(path, ios::binary);
-    if (!ifs)
-    {
-        throw runtime_error("Could not open file: " + path);
-    }
-    return string(
-        istreambuf_iterator<char>(ifs),
-        istreambuf_iterator<char>());
-}
+
 
 int main()
 {
-    cout << "Run which lexer?\n1) manual (ASCII, C++ subset)\n2) regex (C++ subset)\n> ";
+    cout << "Run which lexer?\n1) manual (ASCII, C++ subset)\n2) regex (C++ subset)\n3) x86 assembler (prog_x86.asm -> prog_x86.bin)\n> ";
     int choice = 0;
     if (!(cin >> choice))
     {
@@ -3068,6 +3343,9 @@ int main()
             Lexer2 lx{input};
             toks = lx.tokenize();
         }
+        else if (choice == 3) {
+            return runX86Assembler();
+        }
         else
         {
             cerr << "Please enter 1 or 2\n";
@@ -3084,7 +3362,6 @@ int main()
             printDecl(d, 2);
         cout << "]\n";
 
-        // your analysis passes
         runScopeAnalysis(decls);
         runTypeCheck(decls);
         runIRGen(decls);
@@ -3122,3 +3399,102 @@ int main()
 //                       -> pow (**)
 //                       -> unary (+, -, !, ~)
 //                         -> postfix -> primary
+
+
+
+
+
+
+// assembler:
+// ------------------------------ x86 Assembler: What this supports ------------------------------
+//
+// Architecture
+// - 32-bit x86, little-endian
+// - Emits a flat binary (prog_x86.bin) with raw machine code
+//   (no ELF/PE headers, no linking, no OS integration)
+//
+// Registers
+// - General-purpose 32-bit registers:
+//     eax, ebx, ecx, edx, esi, edi, esp, ebp
+//
+// Immediate formats
+// - Decimal:   123, -45
+// - Hex (C-style): 0xFF, 0X1A3
+// - Hex (MASM-style): FFh, 1A3h
+//
+// Instructions
+//
+// Data movement
+// - mov reg, imm32
+//     Encoded as: B8+rd imm32
+//     Examples:
+//       mov eax, 10      ; B8 0A 00 00 00
+//       mov ebx, 0xFF    ; BB FF 00 00 00
+//
+// - mov reg, reg
+//     Encoded as: 89 /r  (mov r/m32, r32) with modrm mod = 11 (reg-reg)
+//     Example:
+//       mov eax, ebx     ; 89 D8
+//
+// Arithmetic / logic
+// - add reg, imm32
+//     Encoded as: 81 /0 imm32
+// - sub reg, imm32
+//     Encoded as: 81 /5 imm32
+// - cmp reg, imm32
+//     Encoded as: 81 /7 imm32
+//
+// - add reg, reg
+//     Encoded as: 01 /r  (add r/m32, r32, mod = 11)
+// - sub reg, reg
+//     Encoded as: 29 /r  (sub r/m32, r32, mod = 11)
+// - cmp reg, reg
+//     Encoded as: 39 /r  (cmp r/m32, r32, mod = 11)
+//
+// Increment / decrement
+// - inc reg
+//     Encoded as: 40+rd
+// - dec reg
+//     Encoded as: 48+rd
+//
+// Stack
+// - push reg
+//     Encoded as: 50+rd
+// - pop reg
+//     Encoded as: 58+rd
+//
+// Control flow
+// - jmp label
+//     Encoded as: E9 rel32
+// - je label
+//     Encoded as: 0F 84 rel32
+// - jne label
+//     Encoded as: 0F 85 rel32
+// - ret
+//     Encoded as: C3
+//
+// Labels & branches
+// - Labels are written as:
+//       start:
+//       loop:
+//   at the beginning of a line (no instruction on the same line)
+// - The assembler does two passes:
+//     1) First pass: record label addresses, emit branch instructions with placeholder rel32.
+//     2) Second pass: compute 32-bit relative displacement for each jmp/je/jne and patch it.
+//   The displacement is: target_address - next_instruction_address
+//
+// Input / Output
+// - Input file:  prog_x86.s
+//   * Plain text assembly file with the syntax described above.
+//   * Comments with ';' or '#' at any position in the line are ignored.
+//
+// - Output file: prog_x86.bin
+//   * Raw machine code for 32-bit x86, little-endian.
+//   * The program prints how many bytes were written, e.g.:
+//       "Assembler: wrote 37 bytes to prog_x86.bin"
+//
+// Limitations / Non-goals
+// - No memory operands (e.g., [eax], [ebp-4]).
+// - No directives (.data, .text, .globl, etc.).
+// - No function calling convention support, no system calls, no OS integration.
+// - Not a full x86 assembler; only a minimal subset for the project bonus.
